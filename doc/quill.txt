@@ -189,6 +189,10 @@ can override them. Without 'termguicolors' the diff groups link to
                       Status float text.
   QuillFloat  QuillBorder  QuillTitle  QuillPlaceholder  QuillPromptIcon
   QuillGutter         Floats, the prompt, and the virtual-line gutter.
+  QuillBorder         Shared thicker, higher-contrast border on the prompt,
+                      picker and status indicator.
+  QuillPickerBorder   Alias for QuillBorder.
+  QuillPickerSelected Selected file row.
 
 ==============================================================================
 7. CONCURRENT SESSIONS                                        *quill-sessions*
@@ -218,13 +222,17 @@ Use @path in instructions, including direct commands and follow-up prompts: >
     :10,20Quill match @src/types.lua and @"docs/api notes.md"
     :10,20Quill use @src/types.lua#5-25
 <
-Type @ in the prompt to search files in a rounded, bordered picker.
-Tab/S-Tab select a candidate; Enter
-accepts a selected candidate, and another Enter submits the prompt. Enter with
+Type @ in the prompt to search files in a bordered picker.
+Tab/S-Tab select a candidate; Enter accepts a selected candidate, and another
+Enter submits the prompt. Enter with
 no selected candidate submits directly. Completion quotes spaces in filenames.
 Install rg for asynchronous project-wide fuzzy search that respects ignore
 files. Without rg, directory path completion is available. Typed mentions work
 without rg. Use \@ for a literal at sign; emails are not file mentions.
+
+The picker shows at most eight rows, scrolls to the selected file, and opens
+above the prompt if needed. Quill draws its own floating picker and border;
+native popup menu settings are left unchanged.
 
 Bare paths resolve against the source file's Git root (or the working
 directory), then the source directory, then the working directory. ./ and ../

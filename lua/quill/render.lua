@@ -2,6 +2,8 @@
 local hunks = require("quill.hunks")
 
 local M = {}
+-- Share the same heavier outline across the prompt, picker, and status indicator.
+M.border = { "┏", "━", "┓", "┃", "┛", "━", "┗", "┃" }
 M.ns = vim.api.nvim_create_namespace("quill_preview")
 local flash_ns = vim.api.nvim_create_namespace("quill_flash")
 local float_ns = vim.api.nvim_create_namespace("quill_float")
@@ -204,8 +206,10 @@ function M.define_highlights()
     QuillPlaceholder = { link = "Comment" },
     QuillPromptIcon = { fg = accent, bold = true },
     QuillFloat = { link = "NormalFloat" },
-    QuillBorder = { link = "FloatBorder" },
-    QuillTitle = { fg = accent, bg = color("FloatBorder", "bg") or float_bg, bold = true },
+    QuillBorder = { fg = blend(fg, float_bg, 0.7), bg = float_bg, bold = true },
+    QuillPickerBorder = { link = "QuillBorder" },
+    QuillPickerSelected = { bg = blend(accent, float_bg, 0.2), bold = true },
+    QuillTitle = { fg = accent, bg = float_bg, bold = true },
   }
   if not vim.o.termguicolors then
     for name, target in pairs({ QuillDelete = "DiffDelete", QuillDeleteText = "DiffText", QuillDeleteDim = "DiffDelete",
@@ -259,7 +263,7 @@ function M.status(state, chunks)
       width = 1,
       height = 1,
       style = "minimal",
-      border = "rounded",
+      border = M.border,
       focusable = false,
       zindex = 60,
     })

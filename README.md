@@ -179,11 +179,16 @@ Mention files in the floating prompt, a direct command, or a follow-up:
 :10,20Quill use @src/types.lua#5-25 and @"docs/api notes.md"
 ```
 
-Type `@` in the prompt to open a rounded, bordered file picker, then keep typing to filter. `<Tab>` / `<S-Tab>`
-select a candidate; `<CR>` accepts a selected file. Press `<CR>` again to send the prompt.
+Type `@` in the prompt to open the bordered file picker, then keep typing to filter.
+`<Tab>` / `<S-Tab>` select a candidate; `<CR>` accepts a selected file. Press `<CR>` again to send the prompt.
 If no candidate is selected, `<CR>` sends the instruction directly. Spaces in selected
 filenames are quoted automatically. Project-wide fuzzy search uses `rg` asynchronously
 and respects ignore files. Without `rg`, completion matches paths in a directory.
+The picker shows up to eight rows and scrolls to the selected file. It opens above the
+prompt when space below is limited. Its border is drawn by Quill, independently of the
+native completion menu and its global settings.
+The input prompt, file picker, and generation indicator share a thicker, higher-contrast
+outline, styled by the `QuillBorder` highlight group.
 
 Bare paths resolve from the source file's Git root (or Neovim's working directory), then
 its directory, then the working directory. `@./file.lua` and `@../file.lua` resolve from
@@ -212,6 +217,7 @@ and 1 MiB of attached text per instruction, respectively.
 | `quill/hunks.lua` | Pure diff model. `compute` turns `vim.diff` output into hunks, `merge` builds the final text from the accepted ones, `inline` finds the changed words in a line pair. |
 | `quill/render.lua` | Draws the preview with extmarks only: line and word highlights, virtual lines, signs, key chips, and the status float. |
 | `quill/prompt.lua` | The floating instruction input. |
+| `quill/picker.lua` | The bordered file picker, with bounded height, scrolling, and selection previews. |
 
 Highlights are mixed from your colorscheme's `DiagnosticError` and `DiagnosticOk` colors over
 its `Normal` background and recomputed on `ColorScheme`. Every group is named `Quill*` and
