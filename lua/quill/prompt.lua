@@ -5,6 +5,71 @@ local mentions = require("quill.mentions")
 local ns = vim.api.nvim_create_namespace("quill_prompt")
 local WIDTH = 64
 
+-- pumborder is available on newer Neovim versions. On older versions, put a
+-- border-only float behind the native menu so its completion behavior stays intact.
+local function completion_border(buf, win)
+  if vim.fn.exists("+pumborder") == 1 then
+    local prior = vim.o.pumborder
+    vim.o.pumborder = "rounded"
+    return function()
+      if vim.o.pumborder == "rounded" then vim.o.pumborder = prior end
+    end
+  end
+
+  local frame, frame_buf, closed
+  local function clear()
+    if frame and vim.api.nvim_win_is_valid(frame) then
+      vim.api.nvim_win_close(frame, true)
+    end
+    frame = nil
+    if frame_buf and vim.api.nvim_buf_is_valid(frame_buf) then
+      vim.api.nvim_buf_delete(frame_buf, { force = true })
+    end
+    frame_buf = nil
+  end
+  local function draw()
+    if closed then return end
+    if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_get_current_win() ~= win
+        or vim.fn.pumvisible() == 0 then
+      return clear()
+    end
+    local pos = vim.fn.pum_getpos()
+    if not pos.height or pos.height == 0 then return clear() end
+    local cfg = {
+      relative = "editor",
+      row = pos.row - 1,
+      col = pos.col - 1,
+      width = pos.width + (pos.scrollbar and 1 or 0),
+      height = pos.height,
+      style = "minimal",
+      border = "rounded",
+      focusable = false,
+      noautocmd = true,
+      zindex = 99, -- The native completion menu has zindex 100.
+    }
+    if frame and vim.api.nvim_win_is_valid(frame) then
+      vim.api.nvim_win_set_config(frame, cfg)
+    else
+      frame_buf = vim.api.nvim_create_buf(false, true)
+      frame = vim.api.nvim_open_win(frame_buf, false, cfg)
+      vim.wo[frame].winhighlight = "NormalFloat:Pmenu,FloatBorder:QuillBorder"
+    end
+  end
+  -- CompleteChanged runs under textlock; window changes must wait for the next tick.
+  vim.api.nvim_create_autocmd("CompleteChanged", { buffer = buf, callback = function()
+    vim.schedule(draw)
+  end })
+  vim.api.nvim_create_autocmd({ "CompleteDone", "InsertLeave" }, { buffer = buf, callback = function()
+    vim.schedule(function()
+      if not closed and vim.fn.pumvisible() == 0 then clear() end
+    end)
+  end })
+  return function()
+    closed = true
+    clear()
+  end
+end
+
 -- The prompt is a scratch buffer, so completion plugins attach to it and their popup steals
 -- <CR>. Opt out through each plugin's documented per-buffer switch, plus a filetype users
 -- can match in their own config.
@@ -64,8 +129,9 @@ function M.open(opts)
     footer_pos = "right",
     zindex = 70,
   })
-  vim.wo[win].winhighlight = "NormalFloat:QuillFloat,FloatBorder:QuillBorder,FloatTitle:QuillTitle"
+  vim.wo[win].winhighlight = "NormalFloat:QuillFloat,FloatBorder:QuillBorder,FloatTitle:QuillTitle,PmenuBorder:QuillBorder"
   vim.wo[win].wrap = false
+  local close_completion_border = completion_border(buf, win)
   -- Native file completion is owned by this prompt, independently of completion plugins.
   vim.opt_local.completeopt = { "menu", "menuone", "noselect", "noinsert" }
   decorate(buf, opts.placeholder or "")
@@ -113,6 +179,7 @@ function M.open(opts)
       return
     end
     done = true
+    close_completion_border()
     if index_job then pcall(index_job.kill, index_job, "sigterm") end
     vim.cmd.stopinsert()
     if vim.api.nvim_win_is_valid(win) then

@@ -179,7 +179,7 @@ Mention files in the floating prompt, a direct command, or a follow-up:
 :10,20Quill use @src/types.lua#5-25 and @"docs/api notes.md"
 ```
 
-Type `@` in the prompt to see files, then keep typing to filter. `<Tab>` / `<S-Tab>`
+Type `@` in the prompt to open a rounded, bordered file picker, then keep typing to filter. `<Tab>` / `<S-Tab>`
 select a candidate; `<CR>` accepts a selected file. Press `<CR>` again to send the prompt.
 If no candidate is selected, `<CR>` sends the instruction directly. Spaces in selected
 filenames are quoted automatically. Project-wide fuzzy search uses `rg` asynchronously

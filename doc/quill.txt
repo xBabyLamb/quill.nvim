@@ -218,7 +218,8 @@ Use @path in instructions, including direct commands and follow-up prompts: >
     :10,20Quill match @src/types.lua and @"docs/api notes.md"
     :10,20Quill use @src/types.lua#5-25
 <
-Type @ in the prompt to search files. Tab/S-Tab select a candidate; Enter
+Type @ in the prompt to search files in a rounded, bordered picker.
+Tab/S-Tab select a candidate; Enter
 accepts a selected candidate, and another Enter submits the prompt. Enter with
 no selected candidate submits directly. Completion quotes spaces in filenames.
 Install rg for asynchronous project-wide fuzzy search that respects ignore

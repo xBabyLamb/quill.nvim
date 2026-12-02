@@ -105,6 +105,93 @@ H.test("Escape closes a prompt with completion open without dispatching", functi
   H.eq("", exec([[return vim.v.errmsg]]), "no errors after completion cleanup")
 end)
 
+H.test("file picker has a rounded border and restores the user's popup setting", function()
+  local native = exec([[return vim.fn.exists('+pumborder') == 1]])
+  local prior
+  if native then
+    prior = exec([[local old=vim.o.pumborder; vim.o.pumborder='double'; return old]])
+  end
+  open()
+  input("@")
+  wait([[return vim.fn.pumvisible() == 1]], "file picker appears")
+  if native then
+    H.eq("rounded", exec([[return vim.o.pumborder]]), "native menu uses rounded border")
+    H.ok(exec([[return vim.wo.winhighlight:find('PmenuBorder:QuillBorder',1,true) ~= nil]]),
+      "picker border matches prompt highlight")
+  else
+    wait([[
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_get_config(win).zindex == 99 then return true end
+      end
+      return false
+    ]], "fallback border appears")
+  end
+  input("<Esc>")
+  wait([[return vim.bo.filetype ~= 'quill_prompt']], "prompt closes")
+  if native then
+    H.eq("double", exec([[return vim.o.pumborder]]), "previous popup border restored")
+    exec([[vim.o.pumborder=...]], { prior })
+  end
+end)
+
+H.test("older Neovim gets a border behind the native menu that follows filtering and closes", function()
+  -- Exercise the compatibility path on newer Neovim too, with its native border disabled.
+  exec([[
+    _G.quill_original_exists=vim.fn.exists
+    if vim.fn.exists('+pumborder') == 1 then
+      _G.quill_original_pumborder=vim.o.pumborder
+      vim.o.pumborder=''
+    end
+    vim.fn.exists=function(name)
+      if name == '+pumborder' then return 0 end
+      return _G.quill_original_exists(name)
+    end
+  ]])
+  open()
+  input("@")
+  wait([[
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_config(win).zindex == 99 then return true end
+    end
+    return false
+  ]], "fallback border float appears")
+  local frame = exec([[
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local cfg=vim.api.nvim_win_get_config(win)
+      if cfg.zindex == 99 then return {cfg=cfg,hl=vim.wo[win].winhighlight,pos=vim.fn.pum_getpos()} end
+    end
+  ]])
+  H.eq(false, frame.cfg.focusable, "frame does not take focus from prompt")
+  H.eq(frame.pos.row - 1, frame.cfg.row, "frame sits above menu's first row")
+  H.eq(frame.pos.col - 1, frame.cfg.col, "frame surrounds menu's first column")
+  H.ok(frame.hl:find("FloatBorder:QuillBorder", 1, true), "border matches the prompt")
+  input("nest")
+  wait([[
+    if #vim.fn.complete_info().items ~= 1 then return false end
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local cfg=vim.api.nvim_win_get_config(win)
+      if cfg.zindex == 99 then return cfg.height == 1 end
+    end
+    return false
+  ]], "frame resizes as matches narrow")
+  input("<Tab><CR>")
+  wait([[
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_config(win).zindex == 99 then return false end
+    end
+    return vim.fn.pumvisible() == 0
+  ]], "accepting a file removes its border float")
+  input("<Esc>")
+  wait([[return vim.bo.filetype ~= 'quill_prompt']], "prompt closes")
+  H.eq("", exec([[return vim.v.errmsg]]), "border cleanup raises no errors")
+  exec([[
+    vim.fn.exists=_G.quill_original_exists
+    if _G.quill_original_pumborder ~= nil then vim.o.pumborder=_G.quill_original_pumborder end
+    _G.quill_original_exists=nil
+    _G.quill_original_pumborder=nil
+  ]])
+end)
+
 vim.fn.jobstop(child)
 vim.fn.delete(temp, "rf")
 H.finish()
