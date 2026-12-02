@@ -1,5 +1,6 @@
 -- One-line floating input anchored above the selection (below it when there is no room).
 local M = {}
+local mentions = require("quill.mentions")
 
 local ns = vim.api.nvim_create_namespace("quill_prompt")
 local WIDTH = 64
@@ -58,23 +59,61 @@ function M.open(opts)
       { " ", "QuillBorder" },
       { " esc ", "QuillKey" }, { " cancel ", "QuillKeyLabel" },
       { " ", "QuillBorder" },
+      { " @ ", "QuillKey" }, { " file · tab ", "QuillKeyLabel" },
     },
     footer_pos = "right",
     zindex = 70,
   })
   vim.wo[win].winhighlight = "NormalFloat:QuillFloat,FloatBorder:QuillBorder,FloatTitle:QuillTitle"
   vim.wo[win].wrap = false
+  -- Native file completion is owned by this prompt, independently of completion plugins.
+  vim.opt_local.completeopt = { "menu", "menuone", "noselect", "noinsert" }
   decorate(buf, opts.placeholder or "")
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = function()
     decorate(buf, opts.placeholder or "")
   end })
 
-  local done = false
+  local done, index_job, files, indexing = false, nil, nil, false
+  local completed_line, completion_line, completion_col
+  local source = opts.source or mentions.source(opts.win and vim.api.nvim_win_get_buf(opts.win) or 0)
+  local function complete(force)
+    if done or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_get_current_win() ~= win
+        or vim.fn.mode():sub(1, 1) ~= "i" then
+      return
+    end
+    local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    local col = vim.api.nvim_win_get_cursor(win)[2]
+    if not force and (line == completed_line or (line == completion_line and col == completion_col)) then return end
+    if vim.fn.pumvisible() == 1 and vim.fn.complete_info({ "selected" }).selected >= 0 then return end
+    local start, query = mentions.completion_token(line, col)
+    if not start then return end
+    completion_line, completion_col = line, col
+    if not files and not indexing then
+      indexing = true
+      index_job = mentions.index(source, function(result)
+        if done then return end
+        files = result or {}
+        complete(true)
+      end)
+    end
+    local matches = files and mentions.candidates(files, query) or {}
+    if #matches == 0 then matches = mentions.local_candidates(source, query) end
+    if #matches > 0 then vim.fn.complete(start, matches) end
+  end
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP" }, { buffer = buf, callback = function()
+    vim.schedule(complete)
+  end })
+  vim.api.nvim_create_autocmd("CompleteDone", { buffer = buf, callback = function()
+    if vim.v.completed_item.word and vim.v.completed_item.word ~= "" then
+      completed_line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+    end
+  end })
   local function close(text)
     if done then
       return
     end
     done = true
+    if index_job then pcall(index_job.kill, index_job, "sigterm") end
     vim.cmd.stopinsert()
     if vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_win_close(win, true)
@@ -91,7 +130,22 @@ function M.open(opts)
   local map = function(modes, lhs, fn)
     vim.keymap.set(modes, lhs, fn, { buffer = buf, nowait = true })
   end
-  map({ "i", "n" }, "<CR>", submit)
+  map("n", "<CR>", submit)
+  vim.keymap.set("i", "<CR>", function()
+    if vim.fn.pumvisible() == 1 and vim.fn.complete_info({ "selected" }).selected >= 0 then
+      return "<C-y>"
+    end
+    vim.schedule(submit)
+    return vim.fn.pumvisible() == 1 and "<C-e>" or ""
+  end, { buffer = buf, expr = true, replace_keycodes = true })
+  vim.keymap.set("i", "<Tab>", function()
+    if vim.fn.pumvisible() == 1 then return "<C-n>" end
+    vim.schedule(function() complete(true) end)
+    return ""
+  end, { buffer = buf, expr = true, replace_keycodes = true })
+  vim.keymap.set("i", "<S-Tab>", function()
+    return vim.fn.pumvisible() == 1 and "<C-p>" or ""
+  end, { buffer = buf, expr = true, replace_keycodes = true })
   map({ "i", "n" }, "<Esc>", function()
     close(nil)
   end)
@@ -107,6 +161,7 @@ function M.open(opts)
     end)
   end })
   vim.cmd.startinsert()
+  return { close = function() close(nil) end, bufnr = buf, win = win }
 end
 
 return M

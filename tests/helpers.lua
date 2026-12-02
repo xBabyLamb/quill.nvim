@@ -17,7 +17,9 @@ function H.test(name, fn)
   end
   vim.cmd("enew!")
   local ok, err = xpcall(fn, debug.traceback)
-  pcall(require("quill").cancel)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    pcall(require("quill").cancel_all, buf)
+  end
   if ok then
     results.pass = results.pass + 1
     io.stdout:write("PASS " .. name .. "\n")

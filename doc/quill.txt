@@ -12,6 +12,8 @@ CONTENTS                                                      *quill-contents*
   4. Review keys ............................. |quill-keys|
   5. Providers ............................... |quill-providers|
   6. Highlights .............................. |quill-highlights|
+  7. Concurrent sessions ..................... |quill-sessions|
+  8. File attachments ........................ |quill-attachments|
 
 ==============================================================================
 1. INTRODUCTION                                           *quill-introduction*
@@ -44,10 +46,13 @@ require("quill").setup({opts})
         mock = {},
       },
       context_lines = 20,
+      attachments = { max_file_bytes = 256 * 1024,
+                      max_total_bytes = 1024 * 1024 },
       mapping = "<leader>k",
       keys = {
         accept = "a", reject = "r", accept_all = "A", reject_all = "R",
         next = "]h", prev = "[h", followup = "f", cancel = { "q", "<Esc>" },
+        next_session = "]q", prev_session = "[q",
       },
     }
 <
@@ -55,6 +60,8 @@ require("quill").setup({opts})
     `context_lines`  Lines above and below the selection sent as context.
     `mapping`        Visual-mode mapping that starts an edit, or false.
     `keys`           Buffer-local keys active during a session.
+    `attachments`    Per-file and per-instruction byte limits. See
+                     |quill-attachments|.
 
 ==============================================================================
 3. COMMANDS                                                   *quill-commands*
@@ -62,15 +69,19 @@ require("quill").setup({opts})
                                                                       *:Quill*
 :[range]Quill [instruction]
     Start an edit on [range]. Without [instruction] a prompt opens.
+    Other non-overlapping sessions in the buffer keep running.
+    [instruction] may contain @file mentions. See |quill-attachments|.
 
     The prompt buffer has 'filetype' `quill_prompt`, and completion is turned
     off in it for blink.cmp, nvim-cmp, mini.completion, and built-in
-    completion, so <CR> always submits. Match the filetype to exclude it from
-    another completion plugin.
+    completion. Quill provides its own @file completion. <CR> submits unless
+    a file is selected in that popup, in which case it accepts the file.
+    Match the filetype to exclude it from another completion plugin.
 
                                                                 *:QuillCancel*
-:QuillCancel
-    Cancel the session in the current buffer and stop its request.
+:QuillCancel[!]
+    Cancel the session nearest the cursor and stop its request.
+    With !, cancel all sessions in the current buffer.
 
 ==============================================================================
 4. REVIEW KEYS                                                    *quill-keys*
@@ -82,12 +93,15 @@ While a session is open these normal-mode keys are mapped in the buffer:
   A        Accept every remaining hunk.
   R        Reject every remaining hunk.
   ]h  [h   Next or previous pending hunk.
+  ]q  [q   Next or previous session, wrapping in file order.
   f        Open a follow-up prompt. The request includes the previous
            instruction and proposal. The range stays the same.
-  q  <Esc> Cancel the session.
+  q  <Esc> Cancel the session nearest the cursor.
 
 When no pending hunks remain, the accepted hunks are written and the session
-closes. The mappings are removed when the session ends.
+closes. Review keys target the session containing the cursor, or the nearest
+range. Shared mappings remain until the last session closes, then any prior
+buffer-local mappings are restored.
 
 ==============================================================================
 5. PROVIDERS                                                 *quill-providers*
@@ -175,5 +189,60 @@ can override them. Without 'termguicolors' the diff groups link to
                       Status float text.
   QuillFloat  QuillBorder  QuillTitle  QuillPlaceholder  QuillPromptIcon
   QuillGutter         Floats, the prompt, and the virtual-line gutter.
+
+==============================================================================
+7. CONCURRENT SESSIONS                                        *quill-sessions*
+
+Start multiple :Quill requests on separate ranges of one file. Each has its
+own job, preview, history, and cancellation. Overlapping selections are refused
+without stopping the original request. Background completion leaves the cursor
+alone. The status float identifies the nearest session and the session count.
+
+Use ]q and [q to navigate sessions. A/R accept/reject all hunks in the nearest
+session. :QuillCancel! stops every session in the current buffer. Accepting a
+session is one undo step; other ranges follow their text when lines move.
+Editing selected text yourself cancels that session to preserve your changes.
+Unloading the buffer cancels its requests and releases its timers and previews.
+
+Lua inspection: >lua
+    require("quill").get_session()   -- nearest session
+    require("quill").get_sessions()  -- list of sessions in the current buffer
+<
+Both also accept a buffer number. get_sessions() returns a new list containing
+the live session objects; treat the objects as read-only.
+
+==============================================================================
+8. FILE ATTACHMENTS                                        *quill-attachments*
+
+Use @path in instructions, including direct commands and follow-up prompts: >
+    :10,20Quill match @src/types.lua and @"docs/api notes.md"
+    :10,20Quill use @src/types.lua#5-25
+<
+Type @ in the prompt to search files. Tab/S-Tab select a candidate; Enter
+accepts a selected candidate, and another Enter submits the prompt. Enter with
+no selected candidate submits directly. Completion quotes spaces in filenames.
+Install rg for asynchronous project-wide fuzzy search that respects ignore
+files. Without rg, directory path completion is available. Typed mentions work
+without rg. Use \@ for a literal at sign; emails are not file mentions.
+
+Bare paths resolve against the source file's Git root (or the working
+directory), then the source directory, then the working directory. ./ and ../
+are relative to the source file. Absolute and ~/ paths are supported. These base
+directories are captured when the session starts. #N attaches one line; #N-M
+attaches an inclusive range. Quote paths containing spaces or a literal #.
+
+Loaded buffers supply unsaved text, including named files not yet on disk.
+Other files are read from disk. Attached contents, paths and line numbers go
+into the request for every provider as reference context. Only the original
+selected region is replaced when you accept a proposal.
+
+Each turn snapshots its own attachments. Follow-ups keep previous snapshots;
+mention a file again to attach fresh contents. Repeated mentions of the same
+file and range within one instruction are deduplicated.
+
+Missing/unreadable files, binary contents and invalid line ranges stop dispatch
+with an error. A failed follow-up keeps the earlier proposal. Limits:
+  attachments.max_file_bytes   262144 (256 KiB), entire source file/buffer
+  attachments.max_total_bytes  1048576 (1 MiB), attached text per instruction
 
  vim:tw=78:ts=8:ft=help:norl:

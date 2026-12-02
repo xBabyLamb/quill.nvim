@@ -1,10 +1,11 @@
--- Cmd-K style inline edit sessions. One session per buffer, driven by a phase table:
+-- Independent inline edit sessions on non-overlapping ranges, driven by a phase table:
 --   prompting -> streaming -> reviewing -> (prompting via follow-up) ... -> closed
 local hunks_mod = require("quill.hunks")
 local render = require("quill.render")
 local context = require("quill.context")
 local prompt = require("quill.prompt")
 local registry = require("quill.providers")
+local mentions = require("quill.mentions")
 
 local M = {}
 
@@ -19,6 +20,7 @@ M.config = {
     copilot = {},
   },
   context_lines = 20,
+  attachments = { max_file_bytes = 256 * 1024, max_total_bytes = 1024 * 1024 },
   mapping = "<leader>k",
   keys = {
     accept = "a",
@@ -27,12 +29,16 @@ M.config = {
     reject_all = "R",
     next = "]h",
     prev = "[h",
+    next_session = "]q",
+    prev_session = "[q",
     followup = "f",
     cancel = { "q", "<Esc>" },
   },
 }
 
-local sessions = {}
+local sessions, mappings, watched = {}, {}, {}
+local next_id = 0
+local close, redraw_buffer
 local anchor_ns = vim.api.nvim_create_namespace("quill_anchor")
 
 local transitions = {
@@ -50,7 +56,38 @@ end
 --- Returns 0-based inclusive start/end rows tracked by the anchor extmark.
 local function range(s)
   local m = vim.api.nvim_buf_get_extmark_by_id(s.bufnr, anchor_ns, s.mark, { details = true })
-  return m[1], m[3].end_row
+  return m[1], m[3].end_row - 1
+end
+
+--- Select by cursor distance; actions remain local even while other requests finish.
+local function session_at(bufnr, row)
+  local best, distance
+  for _, s in ipairs(sessions[bufnr] or {}) do
+    local first, last = range(s)
+    local d = math.max(first - row, row - last, 0)
+    if not distance or d < distance then
+      best, distance = s, d
+    end
+  end
+  return best
+end
+
+local function current_session()
+  local s = session_at(vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)[1] - 1)
+  if s and s.win ~= vim.api.nvim_get_current_win() then
+    render.close_status(s)
+    s.win = vim.api.nvim_get_current_win()
+  end
+  return s
+end
+
+local function valid_selection(s)
+  if not vim.api.nvim_buf_is_loaded(s.bufnr) then
+    return false
+  end
+  local first, last = range(s)
+  return first <= last and vim.deep_equal(s.original,
+    vim.api.nvim_buf_get_lines(s.bufnr, first, last + 1, false))
 end
 
 --- Model output -> lines. Drops markdown fences; while streaming, drops the partial last line.
@@ -86,18 +123,20 @@ end
 
 local function status_chunks(s)
   local k = M.config.keys
+  local count = #(sessions[s.bufnr] or {})
+  local label = (" #%d%s "):format(s.id, count > 1 and (" · %d sessions"):format(count) or "")
   if s.phase == "streaming" then
     local st = s.stats
     local out = {
       { " " .. SPINNER[st.frame % #SPINNER + 1] .. " ", "QuillSpinner" },
-      { "Generating", "QuillStatus" },
+      { "Generating" .. label, "QuillStatus" },
       { ("  %s · %d %s · %d tokens  "):format(st.model, #s.proposed, #s.proposed == 1 and "line" or "lines", st.tokens),
         "QuillMuted" },
     }
     return vim.list_extend(out, key_chips({ { cancel_key(), "cancel" } }))
   end
   if #s.hunks == 0 then
-    return vim.list_extend({ { " ○ ", "QuillMuted" }, { "No changes proposed  ", "QuillStatus" } },
+    return vim.list_extend({ { " ○ ", "QuillMuted" }, { "No changes proposed" .. label, "QuillStatus" } },
       key_chips({ { k.followup, "follow-up" }, { cancel_key(), "close" } }))
   end
   local plus, minus = 0, 0
@@ -108,7 +147,7 @@ local function status_chunks(s)
   end
   local out = {
     { " ✓ ", "QuillDone" },
-    { "Ready ", "QuillStatus" },
+    { "Ready" .. label, "QuillStatus" },
     { "+" .. plus, "QuillPlus" },
     { " ", "QuillMuted" },
     { "−" .. minus, "QuillMinus" },
@@ -134,26 +173,54 @@ local function inline_hint(s)
   }
 end
 
-local function redraw(s)
-  local start = range(s)
-  local win_ok = vim.api.nvim_win_is_valid(s.win)
-  local info = win_ok and vim.fn.getwininfo(s.win)[1]
-  render.draw({
-    bufnr = s.bufnr,
-    start_row = start,
-    original = s.original,
-    proposed = s.proposed,
-    hunks = s.hunks,
-    current = s.current,
-    phase = s.phase,
-    flash = s.flash,
-    inline_hint = inline_hint(s),
-    width = info and info.width or 80,
-    textoff = info and info.textoff or 0,
-  })
-  if s.phase == "streaming" or s.phase == "reviewing" then
-    render.status(s, status_chunks(s))
+-- One status float per source window; all range previews coexist in one namespace.
+local function refresh_status(bufnr)
+  local owners = {}
+  for _, s in ipairs(sessions[bufnr] or {}) do
+    if vim.api.nvim_win_is_valid(s.win) and vim.api.nvim_win_get_buf(s.win) == bufnr then
+      owners[s.win] = session_at(bufnr, vim.api.nvim_win_get_cursor(s.win)[1] - 1)
+    end
   end
+  for _, s in ipairs(sessions[bufnr] or {}) do
+    if owners[s.win] == s and (s.phase == "streaming" or s.phase == "reviewing") then
+      render.status(s, status_chunks(s))
+    else
+      render.close_status(s)
+    end
+  end
+end
+
+redraw_buffer = function(bufnr)
+  render.clear(bufnr)
+  if not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  for _, s in ipairs(sessions[bufnr] or {}) do
+    if valid_selection(s) then
+      local start = range(s)
+      local win_ok = vim.api.nvim_win_is_valid(s.win)
+      local info = win_ok and vim.fn.getwininfo(s.win)[1]
+      render.draw({
+        bufnr = bufnr,
+        append = true,
+        start_row = start,
+        original = s.original,
+        proposed = s.proposed,
+        hunks = s.hunks,
+        current = s.current,
+        phase = s.phase,
+        flash = s.flash,
+        inline_hint = inline_hint(s),
+        width = info and info.width or 80,
+        textoff = info and info.textoff or 0,
+      })
+    end
+  end
+  refresh_status(bufnr)
+end
+
+local function redraw(s)
+  redraw_buffer(s.bufnr)
 end
 
 local function stop_spinner(s)
@@ -172,7 +239,7 @@ local function start_spinner(s)
       return stop_spinner(s)
     end
     s.stats.frame = s.stats.frame + 1
-    render.status(s, status_chunks(s))
+    refresh_status(s.bufnr)
   end))
 end
 
@@ -186,31 +253,57 @@ local function focus_current(s)
   pcall(vim.api.nvim_win_set_cursor, s.win, { row + 1, 0 })
 end
 
-local function unmap(s)
-  for _, lhs in ipairs(s.mapped or {}) do
-    pcall(vim.keymap.del, "n", lhs, { buffer = s.bufnr })
+local function unmap(bufnr)
+  for lhs, prior in pairs(mappings[bufnr] or {}) do
+    pcall(vim.keymap.del, "n", lhs, { buffer = bufnr })
+    if prior then
+      pcall(vim.api.nvim_buf_call, bufnr, function()
+        vim.fn.mapset("n", false, prior)
+      end)
+    end
   end
-  s.mapped = {}
+  mappings[bufnr] = nil
 end
 
-local function close(s, event)
+close = function(s, event, defer_redraw)
+  if s.phase == "closed" then
+    return
+  end
+  -- Close the phase before cancellation: providers may call back synchronously.
+  transition(s, event)
+  if s.prompt then
+    s.prompt.close()
+    s.prompt = nil
+  end
   if s.job then
     s.job.cancel()
     s.job = nil
   end
-  if s.phase ~= "closed" then
-    transition(s, event)
-  end
   stop_spinner(s)
-  unmap(s)
-  render.clear(s.bufnr)
   render.close_status(s)
   pcall(vim.api.nvim_buf_del_extmark, s.bufnr, anchor_ns, s.mark)
-  sessions[s.bufnr] = nil
+  local list = sessions[s.bufnr] or {}
+  for i, other in ipairs(list) do
+    if other == s then
+      table.remove(list, i)
+      break
+    end
+  end
+  if #list == 0 then
+    sessions[s.bufnr] = nil
+    unmap(s.bufnr)
+  end
+  if not defer_redraw then
+    redraw_buffer(s.bufnr)
+  end
 end
 
 --- Applies every accepted hunk in a single nvim_buf_set_lines call, so one `u` undoes it.
 local function finalize(s)
+  if not valid_selection(s) then
+    vim.notify("quill: selected text changed; cancelled the stale proposal", vim.log.levels.WARN)
+    return close(s, "cancel")
+  end
   local accepted = vim.tbl_filter(function(h)
     return h.status == "accepted"
   end, s.hunks)
@@ -280,7 +373,8 @@ local run_request
 local function open_prompt(s)
   local start, stop = range(s)
   local turns = #s.history
-  prompt.open({
+  s.prompt = prompt.open({
+    source = s.source,
     win = s.win,
     row = start,
     end_row = stop,
@@ -309,23 +403,30 @@ local function open_prompt(s)
   })
 end
 
-local function map_session_keys(s)
+local function map_session_keys(bufnr)
+  if mappings[bufnr] then
+    return
+  end
   local k = M.config.keys
   local actions = {
-    [k.accept] = function() resolve(s, "accepted", false) end,
-    [k.reject] = function() resolve(s, "rejected", false) end,
-    [k.accept_all] = function() resolve(s, "accepted", true) end,
-    [k.reject_all] = function() resolve(s, "rejected", true) end,
-    [k.next] = function() move(s, 1) end,
-    [k.prev] = function() move(s, -1) end,
+    [k.accept] = function() M.accept(false) end,
+    [k.reject] = function() M.reject(false) end,
+    [k.accept_all] = function() M.accept(true) end,
+    [k.reject_all] = function() M.reject(true) end,
+    [k.next] = function() M.next_hunk() end,
+    [k.prev] = function() M.prev_hunk() end,
+    [k.next_session] = function() M.next_session() end,
+    [k.prev_session] = function() M.prev_session() end,
     [k.followup] = function() M.followup() end,
   }
   for _, lhs in ipairs(type(k.cancel) == "table" and k.cancel or { k.cancel }) do
     actions[lhs] = function() M.cancel() end
   end
+  mappings[bufnr] = {}
   for lhs, fn in pairs(actions) do
-    vim.keymap.set("n", lhs, fn, { buffer = s.bufnr, nowait = true, desc = "quill session" })
-    s.mapped[#s.mapped + 1] = lhs
+    local prior = vim.fn.maparg(lhs, "n", false, true)
+    mappings[bufnr][lhs] = prior.buffer == 1 and prior or false
+    vim.keymap.set("n", lhs, fn, { buffer = bufnr, nowait = true, desc = "quill session" })
   end
 end
 
@@ -333,9 +434,22 @@ function run_request(s)
   local name = M.config.provider
   local opts = M.config.providers[name] or {}
   local stream = registry[opts.format or name]
-  assert(stream, "quill: unknown provider " .. name)
+  if not stream then
+    vim.notify("quill: unknown provider " .. name, vim.log.levels.ERROR)
+    return close(s, "cancel")
+  end
   s.range = { range(s) }
-  local req = context.request(s, M.config)
+  local ok, req = pcall(context.request, s, M.config)
+  if not ok then
+    vim.notify("quill: " .. tostring(req), vim.log.levels.ERROR)
+    table.remove(s.history)
+    if #s.history == 0 then
+      return close(s, "cancel")
+    end
+    transition(s, "failed")
+    redraw(s)
+    return
+  end
   s.stats = { model = opts.model or name, tokens = 0, frame = 0, started = vim.uv.hrtime() }
   local prior = { proposed = s.proposed, hunks = s.hunks }
   local buffer = {}
@@ -350,9 +464,14 @@ function run_request(s)
     redraw(s)
   end
 
-  s.job = stream(req, opts, {
+  s.request_id = (s.request_id or 0) + 1
+  local request_id = s.request_id
+  local function streaming()
+    return s.phase == "streaming" and s.request_id == request_id
+  end
+  local callbacks = {
     on_chunk = function(text)
-      if s.phase ~= "streaming" then
+      if not streaming() then
         return
       end
       buffer[#buffer + 1] = text
@@ -362,7 +481,7 @@ function run_request(s)
       end
     end,
     on_done = function()
-      if s.phase ~= "streaming" then
+      if not streaming() then
         return
       end
       s.job = nil
@@ -370,10 +489,9 @@ function run_request(s)
       s.history[#s.history].output = table.concat(buffer)
       transition(s, "done")
       update(true)
-      focus_current(s)
     end,
     on_error = function(err)
-      if s.phase ~= "streaming" then
+      if not streaming() then
         return
       end
       s.job = nil
@@ -387,7 +505,13 @@ function run_request(s)
       transition(s, "failed")
       redraw(s)
     end,
-  })
+  }
+  local ok_stream, job = pcall(stream, req, opts, callbacks)
+  if not ok_stream then
+    callbacks.on_error(tostring(job))
+  elseif streaming() then
+    s.job = job
+  end
 end
 
 --- Starts a session on 1-based inclusive lines [line1, line2].
@@ -395,11 +519,21 @@ end
 function M.start(line1, line2, opts)
   opts = opts or {}
   local bufnr = vim.api.nvim_get_current_buf()
-  if sessions[bufnr] then
-    close(sessions[bufnr], "cancel")
+  if line1 < 1 or line2 < line1 or line2 > vim.api.nvim_buf_line_count(bufnr) then
+    vim.notify("quill: invalid selection range", vim.log.levels.WARN)
+    return nil
   end
-  local last = vim.api.nvim_buf_get_lines(bufnr, line2 - 1, line2, false)[1] or ""
+  for _, other in ipairs(sessions[bufnr] or {}) do
+    local first, last = range(other)
+    if line1 - 1 <= last and line2 - 1 >= first then
+      vim.notify("quill: selection overlaps an existing session; finish or cancel it first", vim.log.levels.WARN)
+      return nil
+    end
+  end
+  next_id = next_id + 1
   local s = {
+    id = next_id,
+    source = mentions.source(bufnr),
     bufnr = bufnr,
     win = vim.api.nvim_get_current_win(),
     phase = "prompting",
@@ -408,16 +542,36 @@ function M.start(line1, line2, opts)
     hunks = {},
     current = 1,
     history = {},
-    mapped = {},
     mark = vim.api.nvim_buf_set_extmark(bufnr, anchor_ns, line1 - 1, 0, {
-      end_row = line2 - 1,
-      end_col = #last,
-      right_gravity = false,
-      end_right_gravity = true,
+      end_row = line2,
+      end_col = 0,
+      right_gravity = true,
+      end_right_gravity = false,
     }),
   }
-  sessions[bufnr] = s
-  map_session_keys(s)
+  sessions[bufnr] = sessions[bufnr] or {}
+  table.insert(sessions[bufnr], s)
+  map_session_keys(bufnr)
+  if not watched[bufnr] then
+    watched[bufnr] = true
+    vim.api.nvim_buf_attach(bufnr, false, {
+      on_lines = function()
+        vim.schedule(function()
+          for _, other in ipairs(vim.list_extend({}, sessions[bufnr] or {})) do
+            if not valid_selection(other) then
+              vim.notify("quill: selected text changed; cancelled session #" .. other.id, vim.log.levels.WARN)
+              close(other, "cancel")
+            end
+          end
+          redraw_buffer(bufnr)
+        end)
+      end,
+      on_detach = function()
+        watched[bufnr] = nil
+        vim.schedule(function() M.cancel_all(bufnr, true) end)
+      end,
+    })
+  end
   if opts.instruction then
     s.history[1] = { instruction = opts.instruction }
     transition(s, "submit")
@@ -428,16 +582,16 @@ function M.start(line1, line2, opts)
   return s
 end
 
-local function current_session()
-  return sessions[vim.api.nvim_get_current_buf()]
-end
-
 --- Reopens the prompt (or takes `instruction` directly) to refine the open proposal.
 function M.followup(instruction)
   local s = current_session()
   if not s or s.phase ~= "reviewing" then
     return
   end
+  if not valid_selection(s) then
+    return close(s, "cancel")
+  end
+  s.win = vim.api.nvim_get_current_win()
   transition(s, "followup")
   if instruction then
     s.history[#s.history + 1] = { instruction = instruction }
@@ -462,8 +616,59 @@ function M.prev_hunk() local s = current_session() if s then move(s, -1) end end
 
 --- Read-only snapshot for statuslines and tests.
 function M.get_session(bufnr)
-  return sessions[bufnr or vim.api.nvim_get_current_buf()]
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local win = vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_get_current_win() or vim.fn.bufwinid(bufnr)
+  local row = win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] - 1 or 0
+  return session_at(bufnr, row)
 end
+
+function M.get_sessions(bufnr)
+  return vim.list_extend({}, sessions[bufnr or vim.api.nvim_get_current_buf()] or {})
+end
+
+function M.cancel_all(bufnr, unloading)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  for _, s in ipairs(M.get_sessions(bufnr)) do
+    close(s, "cancel", true)
+  end
+  render.clear(bufnr)
+  if not unloading then redraw_buffer(bufnr) end
+end
+
+local function move_session(step)
+  local list = M.get_sessions()
+  if #list == 0 then
+    return
+  end
+  table.sort(list, function(a, b) return range(a) < range(b) end)
+  local current = current_session()
+  for i, s in ipairs(list) do
+    if s == current then
+      local target = list[(i - 1 + step) % #list + 1]
+      target.win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_cursor(0, { range(target) + 1, 0 })
+      redraw_buffer(target.bufnr)
+      return
+    end
+  end
+end
+
+function M.next_session() move_session(1) end
+function M.prev_session() move_session(-1) end
+
+local group = vim.api.nvim_create_augroup("quill_sessions", { clear = true })
+vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+  group = group,
+  callback = function(args) M.cancel_all(args.buf, true) end,
+})
+vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinEnter" }, {
+  group = group,
+  callback = function(args)
+    if sessions[args.buf] then
+      refresh_status(args.buf)
+    end
+  end,
+})
 
 function M.setup(user)
   M.config = vim.tbl_deep_extend("force", M.config, user or {})

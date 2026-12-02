@@ -118,7 +118,9 @@ end
 
 --- view = { bufnr, start_row, original, proposed, hunks, current, phase, width, textoff, inline_hint, flash }
 function M.draw(view)
-  vim.api.nvim_buf_clear_namespace(view.bufnr, M.ns, 0, -1)
+  if not view.append then
+    vim.api.nvim_buf_clear_namespace(view.bufnr, M.ns, 0, -1)
+  end
   for i, h in ipairs(view.hunks) do
     draw_hunk(view.start_row, i, h, view)
   end

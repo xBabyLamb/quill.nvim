@@ -6,6 +6,8 @@ local context = require("quill.context")
 local bin = vim.fn.fnamemodify("tests/bin", ":p"):gsub("/$", "")
 vim.env.PATH = bin .. ":" .. vim.env.PATH
 local log = vim.fn.tempname()
+local attachment = vim.fn.tempname()
+vim.fn.writefile({ "reference value = 2" }, attachment)
 vim.env.QUILL_FAKE_LOG = log
 
 -- setup() deep-merges into the live config, so start each test from clean provider opts.
@@ -93,7 +95,7 @@ for _, case in ipairs(cases) do
   H.test(p .. " streams the CLI's JSONL events into the preview", function()
     setup({ provider = p, providers = { [p] = { model = "gpt-test" } } })
     local buf = H.buffer({ "local x = 1", "return x" })
-    ai.start(1, 2, { instruction = "bump it" })
+    ai.start(1, 2, { instruction = "bump it using @" .. attachment })
     H.wait_phase("reviewing", 5000)
     local s = ai.get_session()
     H.eq({ "local x = 2", "return x" }, s.proposed, "only the final answer, fences stripped")
@@ -103,6 +105,7 @@ for _, case in ipairs(cases) do
     case.check_argv(rec.argv)
     H.ok(rec.stdin:find("<selection>\nlocal x = 1\nreturn x\n</selection>", 1, true), "selection on stdin")
     H.ok(rec.stdin:find("Instruction: bump it", 1, true), "instruction on stdin")
+    H.ok(rec.stdin:find("reference value = 2", 1, true), "attached contents on stdin")
     for _, a in ipairs(rec.argv) do
       H.ok(not a:find("bump it", 1, true), "instruction kept out of argv")
     end

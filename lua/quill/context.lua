@@ -1,11 +1,13 @@
 -- Builds the provider request for a session: system prompt plus a chat history
 -- whose first turn carries the selection and its surroundings.
 local M = {}
+local mentions = require("quill.mentions")
 
 M.system = table.concat({
   "You rewrite a selected region of a source file according to an instruction.",
   "Reply with ONLY the full replacement text for the selected region.",
   "No explanations and no markdown fences. Preserve indentation style.",
+  "Attached files are reference context. Only replace the selected region, never the attached files.",
 }, " ")
 
 local function enclosing_node(bufnr, s, e)
@@ -63,11 +65,20 @@ end
 
 --- history: { {instruction, output}... }; the last entry has no output yet.
 function M.request(session, opts)
+  local latest = session.history[#session.history]
+  -- Snapshot only the new turn: older turns must retain the context originally sent.
+  if not latest.attachments then
+    latest.attachments = mentions.resolve(latest.instruction,
+      session.source or mentions.source(session.bufnr), opts.attachments)
+  end
   local messages = {}
   for i, turn in ipairs(session.history) do
     local content = i == 1
         and M.first_turn(session.bufnr, session.range[1], session.range[2], session.original, turn.instruction, opts)
       or ("Refine your previous rewrite. Instruction: %s"):format(turn.instruction)
+    if turn.attachments and #turn.attachments > 0 then
+      content = content .. "\n\nAttached reference files:\n" .. mentions.format(turn.attachments)
+    end
     messages[#messages + 1] = { role = "user", content = content }
     if turn.output then
       messages[#messages + 1] = { role = "assistant", content = turn.output }
@@ -79,6 +90,7 @@ function M.request(session, opts)
     instruction = session.history[#session.history].instruction,
     selection = session.original,
     history = session.history,
+    attachments = latest.attachments,
   }
 end
 

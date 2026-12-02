@@ -4,6 +4,8 @@ local ai = require("quill")
 
 local port = 18765
 local log = vim.fn.tempname()
+local attachment = vim.fn.tempname()
+vim.fn.writefile({ "reference value = 2" }, attachment)
 local server = vim.system({ "python3", vim.fn.fnamemodify("tests/sse_server.py", ":p"), tostring(port), log })
 vim.wait(3000, function()
   return vim.system({ "curl", "-s", "-o", "/dev/null", "-X", "POST", "-d", "{\"messages\":[{\"content\":\"\"}]}",
@@ -26,7 +28,7 @@ for _, fmt in ipairs({ "openai", "anthropic" }) do
       providers = { fake = { format = fmt, base_url = ("http://127.0.0.1:%d/v1"):format(port), model = "m", api_key_env = "FAKE_KEY" } },
     })
     local buf = H.buffer({ "local x = 1", "return x" })
-    ai.start(1, 2, { instruction = "bump" })
+    ai.start(1, 2, { instruction = "bump using @" .. attachment })
     H.wait_phase("reviewing", 5000)
     local s = ai.get_session()
     H.eq({ "local x = 2", "return x" }, s.proposed, "fences stripped and chunks reassembled")
@@ -43,6 +45,8 @@ for _, fmt in ipairs({ "openai", "anthropic" }) do
       H.ok(req.body.system:find("rewrite", 1, true), "system prompt")
     end
     H.eq(true, req.body.stream, "stream flag")
+    H.ok(req.body.messages[#req.body.messages].content:find("reference value = 2", 1, true),
+      "attached content sent over the wire")
     H.keys("A")
     H.eq({ "local x = 2", "return x" }, H.lines(buf), "applied")
   end)
@@ -78,4 +82,5 @@ H.test("missing API key reports an error and closes the session", function()
 end)
 
 server:kill("sigterm")
+vim.fn.delete(attachment)
 H.finish()
